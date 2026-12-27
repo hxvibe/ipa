@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 20
     env:
       SITE_URL: ${{ inputs.url || 'https://example.com' }}
-      APP_NAME: ${{ inputs.name }}
+      APP_NAME: ${{ github.event_name == 'push' && '시험 앱' || inputs.name }}
       ICON_URL: ${{ inputs.icon_url }}
     steps:
       - name: 준비
@@ -211,6 +211,17 @@ jobs:
           slug = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^www\.", "", host.lower())).strip("-")[:40]
           bundle_id = f"com.site2ipa.{slug}.x{hashlib.sha256(url.encode()).hexdigest()[:8]}"
 
+          # Apple은 서명할 때 앱 이름에 영문, 숫자, 공백만 허용하므로 기본 이름은 영문으로 두고
+          # 홈 화면에 보이는 실제 이름은 ko.lproj의 현지화 문자열로 넣는다
+          if re.fullmatch(r"[A-Za-z0-9 ]+", name):
+              safe_name = name
+          else:
+              safe_name = slug.replace("-", " ")[:30].strip() or "Site App"
+          os.makedirs("ko.lproj", exist_ok=True)
+          with open("ko.lproj/InfoPlist.strings", "wb") as f:
+              plistlib.dump({"CFBundleDisplayName": name, "CFBundleName": name}, f,
+                            fmt=plistlib.FMT_BINARY)
+
           iconset = "Assets.xcassets/AppIcon.appiconset"
           os.makedirs(iconset, exist_ok=True)
           icon.save(f"{iconset}/icon.png")
@@ -225,11 +236,11 @@ jobs:
           run = os.environ.get("GITHUB_RUN_NUMBER", "1")
           plist = {
               "CFBundleDevelopmentRegion": "ko",
-              "CFBundleDisplayName": name,
+              "CFBundleDisplayName": safe_name,
               "CFBundleExecutable": "SiteApp",
               "CFBundleIdentifier": bundle_id,
               "CFBundleInfoDictionaryVersion": "6.0",
-              "CFBundleName": name[:15],
+              "CFBundleName": safe_name[:15].strip(),
               "CFBundlePackageType": "APPL",
               "CFBundleShortVersionString": f"1.0.{run}",
               "CFBundleVersion": run,
@@ -505,6 +516,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Merge icon.plist" Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" Info.plist
           cp Info.plist "$APP/Info.plist"
+          cp -R ko.lproj "$APP/"
           plutil -convert binary1 "$APP/Info.plist"
           plutil -lint "$APP/Info.plist"
           test -f "$APP/Assets.car"
