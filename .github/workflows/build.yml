@@ -1,0 +1,525 @@
+name: 사이트를 IPA로 만들기
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "사이트 링크 (예: https://example.com)"
+        required: true
+        type: string
+      name:
+        description: "앱 이름 (비우면 사이트 이름 사용)"
+        required: false
+        type: string
+      icon_url:
+        description: "아이콘 이미지 링크 (비우면 자동으로 찾음)"
+        required: false
+        type: string
+  # 이 파일을 고치면 example.com으로 시험 빌드만 합니다 (다운로드는 만들지 않음)
+  push:
+    branches: [main]
+    paths: [".github/workflows/build.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      SITE_URL: ${{ inputs.url || 'https://example.com' }}
+      APP_NAME: ${{ inputs.name }}
+      ICON_URL: ${{ inputs.icon_url }}
+    steps:
+      - name: 준비
+        run: |
+          mkdir -p work && cd work
+          python3 -m venv venv
+          venv/bin/pip install --quiet pillow resvg-py
+
+      - name: 사이트 이름과 아이콘 가져오기
+        working-directory: work
+        run: |
+          cat > prepare.py <<'PYTHON_END'
+          import hashlib, io, json, os, plistlib, re, sys
+          import urllib.request
+          from html.parser import HTMLParser
+          from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+          from PIL import Image, ImageDraw, ImageFont
+
+          UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+                "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148")
+          SIZE = 1024
+
+          def normalize(raw):
+              raw = raw.strip()
+              if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
+                  raw = "https://" + raw
+              p = urlsplit(raw)
+              if p.scheme.lower() not in ("http", "https") or not p.hostname:
+                  sys.exit("::error::http 또는 https 사이트 링크를 넣어 주세요.")
+              host = p.hostname.encode("idna").decode()
+              netloc = host + (f":{p.port}" if p.port else "")
+              return urlunsplit((p.scheme.lower(), netloc,
+                                 quote(p.path or "/", safe="/%:@!$&'()*+,;=~-._"),
+                                 quote(p.query, safe="/%:@!$&'()*+,;=~-._?"),
+                                 quote(p.fragment, safe="/%:@!$&'()*+,;=~-._?")))
+
+          def fetch(url, limit=10_000_000):
+              req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "ko,en;q=0.8"})
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return r.read(limit), r.geturl(), r.headers.get_content_charset()
+
+          class Head(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.links, self.meta, self.title = [], {}, ""
+                  self.base, self._title = None, False
+              def handle_starttag(self, tag, attrs):
+                  a = {k: (v or "") for k, v in attrs}
+                  if tag == "link":
+                      self.links.append(a)
+                  elif tag == "meta":
+                      key = (a.get("property") or a.get("name") or "").lower()
+                      self.meta.setdefault(key, a.get("content", ""))
+                  elif tag == "base" and a.get("href"):
+                      self.base = self.base or a["href"]
+                  elif tag == "title" and not self.title:
+                      self._title = True
+              def handle_endtag(self, tag):
+                  if tag == "title":
+                      self._title = False
+              def handle_data(self, data):
+                  if self._title:
+                      self.title += data
+
+          def biggest(sizes):
+              if "any" in (sizes or "").lower():
+                  return 512
+              return max([int(n) for n in re.findall(r"(\d+)x", (sizes or "").lower())] or [0])
+
+          def open_image(url):
+              data = fetch(url)[0]
+              if b"<svg" in data[:2000].lower():
+                  import resvg_py
+                  out = resvg_py.svg_to_bytes(svg_string=data.decode("utf-8", "replace"), width=SIZE)
+                  data = bytes(out)
+              img = Image.open(io.BytesIO(data))
+              if img.format == "ICO":
+                  img.size = max(img.info.get("sizes", {img.size}))
+              img.load()
+              return img.convert("RGBA")
+
+          def compose(img):
+              side = max(img.size)
+              square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+              square.paste(img, ((side - img.width) // 2, (side - img.height) // 2))
+              opaque = square.getchannel("A").getextrema()[0] > 250
+              if opaque and side >= 100:
+                  return square.convert("RGB").resize((SIZE, SIZE), Image.LANCZOS)
+              # 투명하거나 작은 아이콘: 흰 배경 가운데에 여백을 두고 배치
+              box = int(SIZE * (0.72 if side >= 100 else 0.5))
+              small = square.resize((box, box), Image.LANCZOS)
+              # 흰색 로고는 흰 배경에서 안 보이므로 어두운 배경 사용
+              px = square.resize((64, 64)).convert("RGBA").tobytes()
+              seen = [(px[i] + px[i+1] + px[i+2]) / 3 for i in range(0, len(px), 4) if px[i+3] > 128]
+              light = bool(seen) and sum(seen) / len(seen) > 225
+              canvas = Image.new("RGB", (SIZE, SIZE), (28, 28, 30) if light else (255, 255, 255))
+              canvas.paste(small, ((SIZE - box) // 2,) * 2, small)
+              return canvas
+
+          def letter_icon(host):
+              hue = int(hashlib.sha256(host.encode()).hexdigest(), 16) % 360
+              img = Image.new("RGB", (SIZE, SIZE), f"hsl({hue}, 55%, 42%)")
+              ch = re.sub(r"^www\.", "", host)[:1].upper()
+              ImageDraw.Draw(img).text((SIZE // 2, SIZE // 2), ch, fill="white",
+                                       font=ImageFont.load_default(560), anchor="mm")
+              return img
+
+          url = normalize(os.environ["SITE_URL"])
+          host = urlsplit(url).hostname
+          head, page, manifest = Head(), url, {}
+          try:
+              body, page, charset = fetch(url)
+              m = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)", body[:4096], re.I)
+              charset = charset or (m.group(1).decode() if m else "utf-8")
+              try:
+                  text = body.decode(charset, "replace")
+              except LookupError:
+                  text = body.decode("utf-8", "replace")
+              head.feed(text)
+          except Exception as e:
+              print(f"::warning::사이트 페이지를 읽지 못해 기본값을 사용합니다: {e}")
+          base = urljoin(page, head.base) if head.base else page
+
+          touch, icons, manifest_icons = [], [], []
+          for l in head.links:
+              rel, href = l.get("rel", "").lower().split(), l.get("href", "").strip()
+              if not href or href.startswith("data:"):
+                  continue
+              full = urljoin(base, href)
+              if any(r.startswith("apple-touch-icon") for r in rel):
+                  touch.append((biggest(l.get("sizes")) or 180, full))
+              elif "icon" in rel:
+                  icons.append((biggest(l.get("sizes")) or (512 if ".svg" in href else 16), full))
+              elif "manifest" in rel and not manifest:
+                  try:
+                      manifest = json.loads(fetch(full)[0].decode("utf-8-sig"))
+                      for i in manifest.get("icons", []):
+                          if "monochrome" not in i.get("purpose", "") and i.get("src"):
+                              manifest_icons.append((biggest(i.get("sizes")), urljoin(full, i["src"])))
+                  except Exception as e:
+                      print(f"manifest 건너뜀: {e}")
+
+          order = lambda items: [u for _, u in sorted(items, key=lambda x: -x[0])]
+          custom = os.environ.get("ICON_URL", "").strip()
+          if custom:
+              candidates = [custom]
+          else:
+              candidates = (order(touch) + order(manifest_icons)
+                            + [urljoin(page, "/apple-touch-icon.png")] + order(icons)
+                            + [urljoin(page, "/favicon.ico"),
+                               f"https://www.google.com/s2/favicons?domain={host}&sz=256"])
+          best = None
+          for c in dict.fromkeys(candidates):
+              try:
+                  img = open_image(c)
+              except Exception as e:
+                  print(f"아이콘 건너뜀: {c} ({e})")
+                  continue
+              if best is None or max(img.size) > max(best[0].size):
+                  best = (img, c)
+              if max(img.size) >= 120:
+                  break
+          if best:
+              print(f"아이콘 사용: {best[1]} {best[0].size}")
+              icon = compose(best[0])
+          elif custom:
+              sys.exit("::error::입력한 아이콘 이미지를 열 수 없습니다.")
+          else:
+              print("::warning::아이콘을 찾지 못해 글자 아이콘을 만들었습니다.")
+              icon = letter_icon(host)
+
+          title = re.split(r"\s+[|\-–—:·]\s+", head.title.strip())[0]
+          name = next((n for n in (
+              os.environ.get("APP_NAME", ""), head.meta.get("apple-mobile-web-app-title", ""),
+              str(manifest.get("short_name") or ""), head.meta.get("og:site_name", ""),
+              str(manifest.get("name") or ""), title, re.sub(r"^www\.", "", host)) if n.strip()), host)
+          name = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", name).split())[:30]
+
+          slug = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^www\.", "", host.lower())).strip("-")[:40]
+          bundle_id = f"com.site2ipa.{slug}.x{hashlib.sha256(url.encode()).hexdigest()[:8]}"
+
+          iconset = "Assets.xcassets/AppIcon.appiconset"
+          os.makedirs(iconset, exist_ok=True)
+          icon.save(f"{iconset}/icon.png")
+          info = {"info": {"author": "xcode", "version": 1}}
+          json.dump(info, open("Assets.xcassets/Contents.json", "w"))
+          json.dump({**info, "images": [{"filename": "icon.png", "idiom": "universal",
+                                         "platform": "ios", "size": "1024x1024"}]},
+                    open(f"{iconset}/Contents.json", "w"))
+
+          orientations = ["UIInterfaceOrientationPortrait", "UIInterfaceOrientationLandscapeLeft",
+                          "UIInterfaceOrientationLandscapeRight"]
+          run = os.environ.get("GITHUB_RUN_NUMBER", "1")
+          plist = {
+              "CFBundleDevelopmentRegion": "ko",
+              "CFBundleDisplayName": name,
+              "CFBundleExecutable": "SiteApp",
+              "CFBundleIdentifier": bundle_id,
+              "CFBundleInfoDictionaryVersion": "6.0",
+              "CFBundleName": name[:15],
+              "CFBundlePackageType": "APPL",
+              "CFBundleShortVersionString": f"1.0.{run}",
+              "CFBundleVersion": run,
+              "CFBundleSupportedPlatforms": ["iPhoneOS"],
+              "LSRequiresIPhoneOS": True,
+              "MinimumOSVersion": "15.0",
+              "UIDeviceFamily": [1, 2],
+              "UIRequiredDeviceCapabilities": ["arm64"],
+              "UILaunchScreen": {},
+              "UIStatusBarHidden": True,
+              "UIRequiresFullScreen": True,
+              "UISupportedInterfaceOrientations": orientations,
+              "UISupportedInterfaceOrientations~ipad":
+                  orientations + ["UIInterfaceOrientationPortraitUpsideDown"],
+              "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False},
+              "NSAppTransportSecurity": {"NSAllowsArbitraryLoadsInWebContent": True},
+              "NSCameraUsageDescription": "사이트에서 사진이나 영상을 촬영할 때 사용합니다.",
+              "NSMicrophoneUsageDescription": "사이트에서 소리를 녹음할 때 사용합니다.",
+              "NSLocationWhenInUseUsageDescription": "사이트에서 현재 위치를 사용할 때 필요합니다.",
+              "NSPhotoLibraryAddUsageDescription": "사이트의 이미지를 사진 앱에 저장할 때 사용합니다.",
+              "SiteStartURL": url,
+          }
+          with open("Info.plist", "wb") as f:
+              plistlib.dump(plist, f)
+          with open("slug.txt", "w") as f:
+              f.write(slug)
+          with open("name.txt", "w") as f:
+              f.write(name)
+          print(f"이름: {name}\n주소: {url}\n번들 ID: {bundle_id}")
+          PYTHON_END
+          venv/bin/python prepare.py
+
+      - name: 앱 빌드
+        working-directory: work
+        run: |
+          cat > App.swift <<'SWIFT_END'
+          import UIKit
+          import WebKit
+
+          @main
+          final class AppDelegate: UIResponder, UIApplicationDelegate {
+              func application(_ application: UIApplication,
+                               configurationForConnecting connectingSceneSession: UISceneSession,
+                               options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+                  let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+                  config.delegateClass = SceneDelegate.self
+                  return config
+              }
+          }
+
+          final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+              var window: UIWindow?
+
+              func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
+                         options connectionOptions: UIScene.ConnectionOptions) {
+                  guard let windowScene = scene as? UIWindowScene else { return }
+                  let window = UIWindow(windowScene: windowScene)
+                  window.rootViewController = WebViewController()
+                  window.makeKeyAndVisible()
+                  self.window = window
+              }
+          }
+
+          final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+              private let webView: WKWebView
+              private let isPopup: Bool
+              private let startURL: URL?
+              private let errorView = UIStackView()
+              private let errorLabel = UILabel()
+              private var failedURL: URL?
+
+              init() {
+                  let config = WKWebViewConfiguration()
+                  config.allowsInlineMediaPlayback = true
+                  config.mediaTypesRequiringUserActionForPlayback = []
+                  config.allowsPictureInPictureMediaPlayback = true
+                  if #available(iOS 15.4, *) {
+                      config.preferences.isElementFullscreenEnabled = true
+                  }
+                  webView = WKWebView(frame: .zero, configuration: config)
+                  isPopup = false
+                  let text = Bundle.main.object(forInfoDictionaryKey: "SiteStartURL") as? String
+                  startURL = text.flatMap { URL(string: $0) }
+                  super.init(nibName: nil, bundle: nil)
+              }
+
+              init(popup config: WKWebViewConfiguration) {
+                  webView = WKWebView(frame: .zero, configuration: config)
+                  isPopup = true
+                  startURL = nil
+                  super.init(nibName: nil, bundle: nil)
+              }
+
+              required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+              var popupWebView: WKWebView { webView }
+
+              override var prefersStatusBarHidden: Bool { true }
+              override var prefersHomeIndicatorAutoHidden: Bool { true }
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = .systemBackground
+                  webView.navigationDelegate = self
+                  webView.uiDelegate = self
+                  webView.allowsBackForwardNavigationGestures = true
+                  webView.translatesAutoresizingMaskIntoConstraints = false
+                  view.addSubview(webView)
+                  NSLayoutConstraint.activate([
+                      webView.topAnchor.constraint(equalTo: view.topAnchor),
+                      webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                      webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+                  ])
+
+                  let refresh = UIRefreshControl()
+                  refresh.addTarget(self, action: #selector(pulled(_:)), for: .valueChanged)
+                  webView.scrollView.refreshControl = refresh
+
+                  setUpErrorView()
+                  if isPopup { addCloseButton() }
+                  if let startURL = startURL { webView.load(URLRequest(url: startURL)) }
+              }
+
+              private func setUpErrorView() {
+                  errorLabel.numberOfLines = 0
+                  errorLabel.textAlignment = .center
+                  errorLabel.textColor = .secondaryLabel
+                  let button = UIButton(type: .system)
+                  button.setTitle("다시 시도", for: .normal)
+                  button.addTarget(self, action: #selector(retry), for: .touchUpInside)
+                  errorView.axis = .vertical
+                  errorView.spacing = 16
+                  errorView.isHidden = true
+                  errorView.addArrangedSubview(errorLabel)
+                  errorView.addArrangedSubview(button)
+                  errorView.translatesAutoresizingMaskIntoConstraints = false
+                  view.addSubview(errorView)
+                  NSLayoutConstraint.activate([
+                      errorView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                      errorView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 32),
+                      errorView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -32)
+                  ])
+              }
+
+              private func addCloseButton() {
+                  let close = UIButton(type: .close)
+                  close.accessibilityLabel = "닫기"
+                  close.addTarget(self, action: #selector(closePopup), for: .touchUpInside)
+                  close.translatesAutoresizingMaskIntoConstraints = false
+                  view.addSubview(close)
+                  let safe = view.safeAreaLayoutGuide
+                  NSLayoutConstraint.activate([
+                      close.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+                      close.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12)
+                  ])
+              }
+
+              @objc private func closePopup() { dismiss(animated: true) }
+
+              @objc private func pulled(_ sender: UIRefreshControl) {
+                  if webView.url == nil { retry() } else { webView.reload() }
+              }
+
+              @objc private func retry() {
+                  errorView.isHidden = true
+                  webView.isHidden = false
+                  if let url = failedURL ?? webView.url ?? startURL {
+                      webView.load(URLRequest(url: url))
+                  }
+              }
+
+              private func finishLoading() { webView.scrollView.refreshControl?.endRefreshing() }
+
+              // MARK: 페이지 이동
+
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  finishLoading()
+              }
+
+              func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+                  finishLoading()
+              }
+
+              func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                           withError error: Error) {
+                  finishLoading()
+                  let nsError = error as NSError
+                  // 취소된 이동이나 외부 앱으로 넘긴 링크는 오류가 아님
+                  guard nsError.domain == NSURLErrorDomain, nsError.code != NSURLErrorCancelled else { return }
+                  failedURL = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+                  errorLabel.text = "페이지를 열 수 없습니다.\n" + error.localizedDescription
+                  webView.isHidden = true
+                  errorView.isHidden = false
+              }
+
+              func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
+
+              func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                           decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                  let webSchemes = ["http", "https", "about", "blob", "data", "javascript"]
+                  guard let url = navigationAction.request.url,
+                        let scheme = url.scheme?.lowercased(),
+                        !webSchemes.contains(scheme) else {
+                      decisionHandler(.allow)
+                      return
+                  }
+                  decisionHandler(.cancel)
+                  // tel:, mailto:, 다른 앱 링크
+                  UIApplication.shared.open(url)
+              }
+
+              // MARK: 새 창과 대화상자
+
+              func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                           for navigationAction: WKNavigationAction,
+                           windowFeatures: WKWindowFeatures) -> WKWebView? {
+                  if navigationAction.navigationType == .linkActivated {
+                      webView.load(navigationAction.request)
+                      return nil
+                  }
+                  // 로그인 창처럼 스크립트가 여는 창은 원래 페이지와 연결을 유지해야 함
+                  let popup = WebViewController(popup: configuration)
+                  popup.modalPresentationStyle = .fullScreen
+                  present(popup, animated: true)
+                  return popup.popupWebView
+              }
+
+              func webViewDidClose(_ webView: WKWebView) {
+                  if isPopup { dismiss(animated: true) }
+              }
+
+              func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                           initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+                  guard presentedViewController == nil else { completionHandler(); return }
+                  let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+                  alert.addAction(UIAlertAction(title: "확인", style: .default) { _ in completionHandler() })
+                  present(alert, animated: true)
+              }
+
+              func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                           initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+                  guard presentedViewController == nil else { completionHandler(false); return }
+                  let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+                  alert.addAction(UIAlertAction(title: "취소", style: .cancel) { _ in completionHandler(false) })
+                  alert.addAction(UIAlertAction(title: "확인", style: .default) { _ in completionHandler(true) })
+                  present(alert, animated: true)
+              }
+
+              func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                           defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                           completionHandler: @escaping (String?) -> Void) {
+                  guard presentedViewController == nil else { completionHandler(nil); return }
+                  let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+                  alert.addTextField { $0.text = defaultText }
+                  alert.addAction(UIAlertAction(title: "취소", style: .cancel) { _ in completionHandler(nil) })
+                  alert.addAction(UIAlertAction(title: "확인", style: .default) { [weak alert] _ in
+                      completionHandler(alert?.textFields?.first?.text)
+                  })
+                  present(alert, animated: true)
+              }
+          }
+          SWIFT_END
+
+          APP=Payload/SiteApp.app
+          mkdir -p "$APP"
+          xcrun --sdk iphoneos swiftc -O -swift-version 5 -parse-as-library \
+            -target arm64-apple-ios15.0 -module-name SiteApp App.swift -o "$APP/SiteApp"
+          xcrun actool Assets.xcassets --compile "$APP" --platform iphoneos \
+            --minimum-deployment-target 15.0 --target-device iphone --target-device ipad \
+            --app-icon AppIcon --output-partial-info-plist icon.plist \
+            --errors --warnings
+          /usr/libexec/PlistBuddy -c "Merge icon.plist" Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" Info.plist
+          cp Info.plist "$APP/Info.plist"
+          plutil -convert binary1 "$APP/Info.plist"
+          plutil -lint "$APP/Info.plist"
+          test -f "$APP/Assets.car"
+          file "$APP/SiteApp"
+          zip -qry "$(cat slug.txt).ipa" Payload
+
+      - name: 다운로드 페이지 만들기
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          SLUG="$(cat slug.txt)"
+          TAG="$SLUG-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          LINK="$(gh release create "$TAG" "$SLUG.ipa" --target "$GITHUB_SHA" \
+            --title "$(cat name.txt)" --notes "$SITE_URL")"
+          echo "### [IPA 다운로드]($LINK)" >> "$GITHUB_STEP_SUMMARY"
